@@ -99,7 +99,8 @@ export function getDataRuntime(scope = 'default') {
     client:runtime.client,
     operations:Object.freeze(Object.fromEntries(runtime.operations)),
     invoke:(operationId, values, options = {}) => invokeDataRequest(operationId, values, { ...options, scope }),
-    subscribe:callback => subscribeDataRuntime(callback, { scope }),
+    subscribe:(callback, options) => subscribeDataRuntime(callback, { ...options, scope }),
+    invalidateQuery:(operationId, values, options) => invalidateDataQuery(operationId, values, { ...options, scope }),
     invalidate:options => invalidateDataRuntime({ ...options, scope })
   });
 }
@@ -108,11 +109,12 @@ export function getDataOperation(operationId, scope = 'default') {
   return stateFor(scope).operations.get(String(operationId || '')) || null;
 }
 
-export function subscribeDataRuntime(callback, { scope = 'default' } = {}) {
+export function subscribeDataRuntime(callback, { scope = 'default', query } = {}) {
   const runtime = stateFor(scope);
   if (typeof callback !== 'function') return () => {};
-  runtime.subscribers.add(callback);
-  return () => runtime.subscribers.delete(callback);
+  const subscription = { callback, query };
+  runtime.subscribers.add(subscription);
+  return () => runtime.subscribers.delete(subscription);
 }
 
 export function invalidateDataRuntime({ scope = 'default', clear = false, reason = 'mutation', operation = null, args = null } = {}) {
@@ -150,20 +152,26 @@ export function invalidateDataRuntime({ scope = 'default', clear = false, reason
   }, runtime);
 }
 
+export function invalidateDataQuery(operationId, values = {}, options = {}) {
+  const runtime = stateFor(options.scope);
+  const { operation, client, args, method } = resolveRequest(runtime, operationId, values, options);
+  if (method !== 'GET' && method !== 'HEAD') {
+    throw new Error(`${operation.operationId}: query invalidation requires a GET/HEAD operation.`);
+  }
+  const key = queryKey(client, operation, args);
+  runtime.cache.delete(key);
+  notify({ type:'invalidate-query', operationId:operation.operationId }, runtime, key);
+}
+
 export function invokeDataRequest(operationId, values = {}, options = {}) {
   const scope = options.scope || 'default';
   const runtime = stateFor(scope);
-  const operation = getDataOperation(operationId, scope);
-  if (!operation) throw new Error(`Unknown OpenAPI operation: ${operationId}`);
-  const client = options.client || runtime.client;
-  if (!client) throw new Error(`No client is configured for ${operation.operationId}.`);
-  const args = operationArgs(operation, values, options);
-  const method = String(operation.method || 'GET').toUpperCase();
+  const { operation, client, args, method } = resolveRequest(runtime, operationId, values, options);
   const invoke = () => invokeClient(client, operation, args);
 
   if (method !== 'GET' && method !== 'HEAD') return mutate(invoke, operation, args, runtime, scope);
 
-  const key = `${clientKey(client)}:${operation.operationId}:${stableStringify({ path:args.path, query:args.query, headers:args.headers })}`;
+  const key = queryKey(client, operation, args);
   const existing = runtime.cache.get(key);
   if (existing && !existing.stale) {
     if (existing.status === 'success') return existing.value;
@@ -179,7 +187,7 @@ export function invokeDataRequest(operationId, values = {}, options = {}) {
   catch (error) {
     entry.status = 'error';
     entry.error = error;
-    notify({ type:'query-error', entry, error }, runtime);
+    notifyQuery({ type:'query-error', entry, error }, runtime);
     throw error;
   }
 
@@ -187,7 +195,7 @@ export function invokeDataRequest(operationId, values = {}, options = {}) {
     entry.status = 'success';
     entry.value = result;
     entry.stale = entry.stale || requestEpoch !== runtime.epoch;
-    queueMicrotask(() => notify({ type:'query', entry }, runtime));
+    queueMicrotask(() => notifyQuery({ type:'query', entry }, runtime));
     return result;
   }
 
@@ -197,14 +205,14 @@ export function invokeDataRequest(operationId, values = {}, options = {}) {
       entry.value = value;
       entry.error = null;
       entry.stale = entry.stale || requestEpoch !== runtime.epoch;
-      notify({ type:'query', entry }, runtime);
+      notifyQuery({ type:'query', entry }, runtime);
       return value;
     },
     error => {
       entry.status = 'error';
       entry.error = error;
       entry.stale = entry.stale || requestEpoch !== runtime.epoch;
-      notify({ type:'query-error', entry, error }, runtime);
+      notifyQuery({ type:'query-error', entry, error }, runtime);
       throw error;
     }
   );
@@ -219,6 +227,20 @@ export function selectDataSchema(schema, path = '') {
     current = current?.properties?.[part] || null;
   }
   return current;
+}
+
+function resolveRequest(runtime, operationId, values, options) {
+  const operation = runtime.operations.get(String(operationId || ''));
+  if (!operation) throw new Error(`Unknown OpenAPI operation: ${operationId}`);
+  const client = options.client || runtime.client;
+  if (!client) throw new Error(`No client is configured for ${operation.operationId}.`);
+  const args = operationArgs(operation, values, options);
+  const method = String(operation.method || 'GET').toUpperCase();
+  return { operation, client, args, method };
+}
+
+function queryKey(client, operation, args) {
+  return `${clientKey(client)}:${operation.operationId}:${stableStringify({ path:args.path, query:args.query, headers:args.headers })}`;
 }
 
 function operationArgs(operation, values, options) {
@@ -320,9 +342,30 @@ function invalidationArgs(args) {
   return { path:{ ...(args?.path || {}) } };
 }
 
-function notify(event, runtime) {
-  for (const callback of [...runtime.subscribers]) {
-    try { callback(event); }
+function notifyQuery(event, runtime) {
+  const { entry } = event;
+  if (!entry.stale && runtime.cache.get(entry.key) === entry) notify(event, runtime);
+}
+
+function matchesQuery(query, runtime, key) {
+  if (typeof query !== 'function') return false;
+  const descriptor = query();
+  if (!descriptor) return false;
+  const { operationId, values, client, headers } = descriptor;
+  try {
+    const request = resolveRequest(runtime, operationId, values, { client, headers });
+    return queryKey(request.client, request.operation, request.args) === key;
+  } catch {
+    // An unconfigured or incomplete source does not identify a query.
+    return false;
+  }
+}
+
+function notify(event, runtime, key) {
+  for (const { callback, query } of [...runtime.subscribers]) {
+    try {
+      if (key === undefined || matchesQuery(query, runtime, key)) callback(event);
+    }
     catch (error) { console.error('Metaproject data runtime subscriber failed', error); }
   }
 }
