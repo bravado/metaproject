@@ -2,7 +2,7 @@ import {
   getDataOperation,
   invokeDataRequest,
   subscribeDataRuntime,
-  invalidateDataRuntime,
+  invalidateDataQuery,
   selectDataSchema
 } from '../data-source/index.js';
 import { ResourceContextController, requestResourceContext } from './context.js';
@@ -16,6 +16,7 @@ export class DataSourceElement extends HTMLElement {
   #explicitScope=null;
   #controller;
   #runtimeUnsubscribe=null;
+  #runtimeScope=null;
   #observer=null;
   #version=0;
 
@@ -28,29 +29,31 @@ export class DataSourceElement extends HTMLElement {
     if (!this.style.display) this.style.display='contents';
     this.#controller.hostConnected();
     this.addEventListener('click',this._onOperation);
-    this.#runtimeUnsubscribe=subscribeDataRuntime(event=>{
-      if (event?.type === 'invalidate' && this.request) this.load();
-    }, { scope:this.scope });
+    this.#subscribe();
     this.#observer=new MutationObserver(records=>{
-      if (records.some(record=>!['loading','error'].includes(record.attributeName))) this.load();
+      if (this.scope !== this.#runtimeScope || records.some(record=>
+        record.target === this && !['loading','error'].includes(record.attributeName)
+      )) this.load();
     });
     this.#observer.observe(this,{attributes:true});
+    const host=this.getRootNode()?.host;
+    if (host) this.#observer.observe(host,{attributeFilter:['scope']});
     this.load();
   }
   disconnectedCallback() {
+    this.#version++;
     this.#observer?.disconnect();
     this.#observer=null;
     this.#runtimeUnsubscribe?.();
     this.#runtimeUnsubscribe=null;
+    this.#runtimeScope=null;
     this.removeEventListener('click',this._onOperation);
+    this.toggleAttribute('loading',false);
     this.#controller.hostDisconnected();
   }
   attributeChangedCallback(name) {
     if (!this.isConnected) return;
-    if (name === 'scope') {
-      this.#runtimeUnsubscribe?.();
-      this.#runtimeUnsubscribe=subscribeDataRuntime(event=>{ if (event?.type === 'invalidate' && this.request) this.load(); }, { scope:this.scope });
-    }
+    if (name === 'scope') this.#subscribe();
     this.load();
   }
   get scope() {
@@ -61,7 +64,7 @@ export class DataSourceElement extends HTMLElement {
   }
   set scope(value) {
     this.#explicitScope = value == null ? null : String(value);
-    if (this.isConnected) { this.#runtimeUnsubscribe?.(); this.#runtimeUnsubscribe=subscribeDataRuntime(event=>{ if (event?.type === 'invalidate' && this.request) this.load(); }, { scope:this.scope }); this.load(); }
+    if (this.isConnected) { this.#subscribe(); this.load(); }
   }
   get request() { return this.getAttribute('request') || ''; }
   set request(value) { value == null ? this.removeAttribute('request') : this.setAttribute('request',String(value)); }
@@ -71,27 +74,64 @@ export class DataSourceElement extends HTMLElement {
   set client(value) { this.#client=value || null; if (this.isConnected) this.load(); }
   get resource() { return this.#resource; }
   get schema() { return this.#schema; }
-  refresh() { invalidateDataRuntime({scope:this.scope,reason:'refresh'}); }
+  refresh() {
+    if (!this.isConnected || !this.request) return;
+    const scope=this.scope;
+    this.#subscribe(scope);
+    const operation=getDataOperation(this.request,scope);
+    if (!operation) {
+      this.load();
+      return;
+    }
+    try {
+      invalidateDataQuery(operation.operationId,this.#parameters(operation),{scope,client:this.#client});
+    } catch (error) {
+      this.#version++;
+      this.#fail(error);
+    }
+  }
+
+  #subscribe(scope=this.scope) {
+    if (scope === this.#runtimeScope) return;
+    this.#runtimeUnsubscribe?.();
+    this.#runtimeScope=scope;
+    this.#runtimeUnsubscribe=subscribeDataRuntime(event=>{
+      if (this.scope === scope && this.request &&
+          (event.type === 'invalidate' || event.type === 'invalidate-query')) this.load();
+    }, {
+      scope,
+      query:()=>{
+        if (!this.isConnected || this.scope !== scope) return null;
+        const operation=getDataOperation(this.request,scope);
+        return operation && {operationId:operation.operationId,values:this.#parameters(operation),client:this.#client};
+      }
+    });
+  }
 
   load() {
     const operationId=this.request;
-    if (!operationId || !this.isConnected) return this.#resource;
-    const operation=getDataOperation(operationId, this.scope);
+    const version=++this.#version;
+    if (!operationId || !this.isConnected) {
+      this.toggleAttribute('loading',false);
+      return this.#resource;
+    }
+    const scope=this.scope;
+    this.#subscribe(scope);
+    const operation=getDataOperation(operationId, scope);
     if (!operation) return this.#fail(new Error(`Unknown OpenAPI operation: ${operationId}`));
-    if (!['GET','HEAD'].includes(String(operation.method).toUpperCase())) {
+    if (!['GET','HEAD'].includes(String(operation.method || 'GET').toUpperCase())) {
       return this.#fail(new Error(`<data-source request="${operationId}"> must reference a GET/HEAD operation.`));
     }
     let result;
-    try { result=invokeDataRequest(operationId,this.#parameters(operation),{scope:this.scope,client:this.#client || undefined}); }
+    try { result=invokeDataRequest(operationId,this.#parameters(operation),{scope,client:this.#client || undefined}); }
     catch (error) { return this.#fail(error); }
-    const version=++this.#version;
     if (isPromiseLike(result)) {
       this.toggleAttribute('loading',true);
       Promise.resolve(result).then(value=>{
-        if (version!==this.#version) return;
+        if (version!==this.#version || scope!==this.scope) return;
         this.toggleAttribute('loading',false);
         this.#apply(value,operation);
-      },error=>{ if (version===this.#version) this.#fail(error); });
+      },error=>{ if (version===this.#version && scope===this.scope) this.#fail(error); });
       return result;
     }
     this.toggleAttribute('loading',false);

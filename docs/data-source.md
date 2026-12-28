@@ -147,13 +147,81 @@ Other invalidation cases may be broader when Core cannot infer a safe resource r
 
 ## Refresh
 
-A source exposes:
+Call `element.refresh()` on a connected source to invalidate its current
+GET/HEAD query. Connected sources with that cache key reload together and share
+one replacement request, even if they use different `select` values. A
+disconnected element's `refresh()` has no effect.
+
+Use `invalidateDataQuery(operationId, values?, options?)` from
+`metaproject/data-source` (or the generated host `/components/index.js`) to
+invalidate a query directly:
 
 ```js
-element.refresh();
+import { getDataRuntime, invalidateDataQuery } from 'metaproject/data-source';
+
+invalidateDataQuery('getJob', { id: 42 }, { scope: 'jobs' });
+// Equivalent when working with a scoped runtime:
+const jobs = getDataRuntime('jobs');
+jobs.invalidateQuery('getJob', { id: 42 });
 ```
 
-Current `refresh()` requests runtime invalidation and therefore may cause other mounted queries to reconsider their cached value. Prefer normal mutation-driven invalidation when possible.
+Pass the same flat parameter values and optional `scope`, `client`, and
+`headers` as for `invokeDataRequest`. Both use the same parameter coercion and
+cache key. Scope defaults to `default`, and client defaults to the one configured
+for that scope. Unknown operations, writes, missing required parameters, and
+missing clients throw. Invalidation returns no value. With no matching
+connected source, the next invocation fetches the query. Refresh can retry a
+cached error or replace a pending request. The old request can still settle for
+its original caller, while the cache and mounted sources use the replacement.
+
+A runtime subscriber can opt in to targeted invalidation with
+`subscribeDataRuntime(callback, { scope, query })`. Supply a function that
+returns the current `{ operationId, values, client, headers }` descriptor.
+The matching callback receives an `invalidate-query` event with `operationId`.
+Existing runtime events are delivered as usual.
+
+For explicit scope-wide invalidation, call `jobs.invalidate()`. Call
+`jobs.invalidate({ clear: true })` to drop the entire scope cache before
+notifying its subscribers.
+
+### Polling a job
+
+The host owns the delay, terminal-state checks, and cleanup. This example
+expects a connected source for `getJob` that exposes the job object as its
+resource. Call the returned cleanup function when the host view is torn down.
+
+```js
+function pollJob(source, delayMs = 2000) {
+  let timer;
+  const stop = () => {
+    clearTimeout(timer);
+    source.removeEventListener('data-loaded', schedule);
+    source.removeEventListener('data-error', schedule);
+  };
+  const schedule = event => {
+    if (event && event.target !== source) return;
+    clearTimeout(timer);
+    if (!source.isConnected ||
+        ['succeeded', 'failed', 'cancelled'].includes(source.resource?.status)) {
+      stop();
+      return;
+    }
+    if (!source.hasAttribute('loading')) {
+      timer = setTimeout(() => {
+        if (!source.isConnected) {
+          stop();
+          return;
+        }
+        if (!source.hasAttribute('loading')) source.refresh();
+      }, delayMs);
+    }
+  };
+  source.addEventListener('data-loaded', schedule);
+  source.addEventListener('data-error', schedule);
+  schedule();
+  return stop;
+}
+```
 
 ## Default REST client and OpenAPI servers
 

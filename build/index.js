@@ -192,7 +192,8 @@ function runtimeEntrySource({scope,apiRoot,operations}){
     "});\n"+
     "registerMetaprojectScope({scope:DEFAULT_SCOPE,operations:OPERATIONS,apiRoot:DEFAULT_API_ROOT});\n"+
     "export const defaultClient=getDataRuntime(DEFAULT_SCOPE).client;\n"+
-    "export { createRestClient, getDataRuntime };\n";
+    "export { createRestClient, getDataRuntime };\n"+
+    "export const invalidateDataQuery=dataSource.invalidateDataQuery;\n";
 }
 async function loadEsbuild(){try{return await import('esbuild');}catch(error){throw new Error('Metaproject build requires esbuild. Reinstall metaproject with npm before building.\n'+error.message);}}
 function helperResolver(components){
@@ -219,7 +220,7 @@ function componentResolver(components){
   const bridge={
     lit:prelude+"export const LitElement=r.LitElement,html=r.html,nothing=r.nothing,unsafeCSS=r.unsafeCSS,css=r.css,svg=r.svg;",
     core:prelude+"export const ResourceContextController=r.ResourceContextController,requestResourceContext=r.requestResourceContext,metaprojectEnvironment=r.metaprojectEnvironment,registerMetaprojectScope=r.registerMetaprojectScope,registerMetaprojectTag=r.registerMetaprojectTag,configureMetaproject=r.configureMetaproject,readDataField=r.readDataField,writeDataField=r.writeDataField,emitDataAction=r.emitDataAction,humanizeField=r.humanizeField;",
-    data:prelude+"export const RestClientError=r.RestClientError,createRestClient=r.createRestClient,configureDataRuntime=r.configureDataRuntime,getDataRuntime=r.getDataRuntime,getDataOperation=r.getDataOperation,subscribeDataRuntime=r.subscribeDataRuntime,invalidateDataRuntime=r.invalidateDataRuntime,invokeDataRequest=r.invokeDataRequest,selectDataSchema=r.selectDataSchema,joinApiUrl=r.joinApiUrl;"
+    data:prelude+"export const RestClientError=r.RestClientError,createRestClient=r.createRestClient,configureDataRuntime=r.configureDataRuntime,getDataRuntime=r.getDataRuntime,getDataOperation=r.getDataOperation,subscribeDataRuntime=r.subscribeDataRuntime,invalidateDataRuntime=r.invalidateDataRuntime,invalidateDataQuery=r.invalidateDataQuery,invokeDataRequest=r.invokeDataRequest,selectDataSchema=r.selectDataSchema,joinApiUrl=r.joinApiUrl;"
   };
   return {name:'metaproject-shared-runtime',setup(build){
     build.onResolve({filter:/^(?:lit|metaproject\/components)$/},args=>({path:args.path==='lit'?'lit':'core',namespace:'mp-runtime-bridge'}));

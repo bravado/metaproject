@@ -46,10 +46,12 @@ try {
   await testSemanticEventFlow(page);
   await testMutationFlow(page);
   await testErrorFlow(page);
+  await testQueryRefreshFlow(page);
+  await testInheritedScopeRefresh(page);
   await testRemoteRuntimeFlow(page,remoteOrigin);
 
   assert.deepEqual(pageErrors,[],'Unexpected browser page errors: '+pageErrors.join('; '));
-  console.log('Browser E2E verified generated read, event, mutation, error, and remote-runtime flows.');
+  console.log('Browser E2E verified generated read, event, mutation, error, query refresh, and remote-runtime flows.');
 } finally {
   await browser?.close();
   await close(hostServer);
@@ -151,6 +153,138 @@ async function testErrorFlow(page){
     ()=>document.querySelector('failure-panel')?.shadowRoot?.querySelector('data-source')?.hasAttribute('error')
   );
   assert.equal(hasError,true);
+}
+
+async function testQueryRefreshFlow(page){
+  const result=await page.evaluate(async ()=>{
+    const { getDataRuntime, invalidateDataQuery }=await import('/components/index.js');
+    const { configureDataRuntime }=globalThis[Symbol.for('metaproject.runtime.v1')];
+    const operations=[{
+      operationId:'getJob',method:'GET',path:'/jobs/{id}',
+      parameters:[{name:'id',in:'path',required:true,schema:{type:'integer'}}]
+    }];
+    const scope='query-refresh-test';
+    const pending=[];
+    const client={invoke:(_operation,args)=>{
+      if (args.path.id !== 42) return {status:'other job'};
+      return new Promise((resolve,reject)=>pending.push({resolve,reject}));
+    }};
+    const otherClient={invoke:()=>({status:'other client'})};
+    configureDataRuntime({scope,operations,client});
+    configureDataRuntime({scope:'query-refresh-other',operations,client:otherClient});
+    const fixture=document.createElement('div');
+    document.body.append(fixture);
+    const counts={};
+    function source(name,{ id=42, select='status', client, sourceScope=scope }={}){
+      const element=document.createElement('data-source');
+      element.scope=sourceScope;
+      element.request='getJob';
+      element.setAttribute('id',id);
+      element.select=select;
+      if (client) element.client=client;
+      counts[name]={loaded:0,errors:0};
+      element.addEventListener('data-loaded',()=>counts[name].loaded++);
+      element.addEventListener('data-error',()=>counts[name].errors++);
+      fixture.append(element);
+      return element;
+    }
+    const first=source('first');
+    const detached=source('detached');
+    detached.remove();
+    detached.refresh();
+    const runtime=getDataRuntime(scope);
+    const current=()=>runtime.invoke('getJob',{id:42});
+    const initial=current();
+    pending[0].reject(new Error('retryable'));
+    await initial.catch(()=>{});
+
+    const second=source('second',{select:'details.progress'});
+    const unrelated=source('unrelated',{id:43});
+    const differentClient=source('differentClient',{client:otherClient});
+    const differentScope=source('differentScope',{sourceScope:'query-refresh-other'});
+    await current().catch(()=>{});
+    const cachedError=[first.hasAttribute('error'),second.hasAttribute('error'),pending.length];
+
+    first.refresh();
+    const replaced=current();
+    invalidateDataQuery('getJob',{id:'42'},{scope});
+    const latest=current();
+    pending[2].resolve({status:'running',details:{progress:70}});
+    await latest;
+    pending[1].resolve({status:'old',details:{progress:10}});
+    await replaced;
+    const output={
+      cachedError, counts, requests:pending.length,
+      resources:[first.resource,second.resource,detached.resource ?? null,
+        unrelated.resource,differentClient.resource,differentScope.resource],
+      error:first.hasAttribute('error') || second.hasAttribute('error'),
+      loading:first.hasAttribute('loading') || second.hasAttribute('loading') || detached.hasAttribute('loading')
+    };
+    fixture.remove();
+    return output;
+  });
+  assert.deepEqual(result,{
+    cachedError:[true,true,1],
+    counts:{
+      first:{loaded:1,errors:1},second:{loaded:1,errors:1},detached:{loaded:0,errors:0},
+      unrelated:{loaded:1,errors:0},differentClient:{loaded:1,errors:0},differentScope:{loaded:1,errors:0}
+    },
+    requests:3,
+    resources:['running',70,null,'other job','other client','other client'],
+    error:false,loading:false
+  });
+}
+
+async function testInheritedScopeRefresh(page){
+  const result=await page.evaluate(async ()=>{
+    const { getDataRuntime, invalidateDataQuery }=await import('/components/index.js');
+    const { configureDataRuntime }=globalThis[Symbol.for('metaproject.runtime.v1')];
+    const operations=[{operationId:'getJob',method:'GET',path:'/job'}];
+    const calls={a:0,b:0};
+    for (const scope of Object.keys(calls)){
+      configureDataRuntime({scope,operations,client:{invoke:()=>scope+ ++calls[scope]}});
+    }
+    const host=document.createElement('div');
+    host.setAttribute('scope','a');
+    const root=host.attachShadow({mode:'open'});
+    const source=document.createElement('data-source');
+    source.request='getJob';
+    const sibling=document.createElement('data-source');
+    sibling.request='getJob';
+    sibling.scope='explicit-sibling';
+    configureDataRuntime({scope:sibling.scope,operations,client:{invoke:()=> 'explicit'}});
+    let siblingLoads=0;
+    sibling.addEventListener('data-loaded',()=>siblingLoads++);
+    root.append(source,sibling);
+    document.body.append(host);
+    const resources=[source.resource];
+
+    host.metaprojectScope='b';
+    getDataRuntime('a').invalidate();
+    resources.push(source.resource);
+    source.refresh();
+    resources.push(source.resource);
+    invalidateDataQuery('getJob',{}, {scope:'b'});
+    resources.push(source.resource);
+
+    delete host.metaprojectScope;
+    host.setAttribute('scope','b');
+    await Promise.resolve();
+    resources.push(source.resource);
+    host.setAttribute('scope','a');
+    await Promise.resolve();
+    resources.push(source.resource);
+    invalidateDataQuery('getJob',{}, {scope:'a'});
+    resources.push(source.resource);
+
+    host.remove();
+    return {resources,calls,siblingLoads};
+  });
+  assert.deepEqual(result,{
+    resources:['a1','a1','b1','b2','b2','a2','a3'],
+    calls:{a:3,b:2},
+    siblingLoads:1
+  });
 }
 
 async function testRemoteRuntimeFlow(page,remoteOrigin){
